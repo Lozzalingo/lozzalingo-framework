@@ -214,7 +214,7 @@ _SELECT_COLS = '''id, title, slug, content, image_url, year, status, project_sta
                   crossposted_linkedin, crossposted_medium, crossposted_substack,
                   crossposted_twitter, crossposted_threads,
                   upvote_count, external_url, parent_id, card_image_url,
-                  external_url_label, expected_release_date'''
+                  external_url_label, expected_release_date, embed_html'''
 
 def _row_to_dict(row):
     """Convert a DB row to a project dict"""
@@ -245,6 +245,7 @@ def _row_to_dict(row):
     d['card_image_url'] = row[30] if len(row) > 30 else None
     d['external_url_label'] = row[31] if len(row) > 31 else None
     d['expected_release_date'] = row[32] if len(row) > 32 else None
+    d['embed_html'] = row[33] if len(row) > 33 else None
     return d
 
 def create_slug(title):
@@ -442,6 +443,31 @@ def get_project_db(project_id):
     except Exception as e:
         print(f"Error getting project: {e}")
         return None
+
+def _fire_publish_hook(project_id):
+    """Fire the optional PROJECTS_ON_PUBLISH config hook when a project goes live.
+
+    Host apps can set app.config['PROJECTS_ON_PUBLISH'] to a callable that takes
+    the project dict (e.g. to notify subscribers). Errors are logged and never
+    block the admin request.
+    """
+    try:
+        from flask import current_app
+        hook = current_app.config.get('PROJECTS_ON_PUBLISH')
+    except RuntimeError:
+        return
+    if not callable(hook):
+        return
+    try:
+        project = get_project_db(project_id)
+        if project:
+            print(f"[PROJECTS] Firing PROJECTS_ON_PUBLISH hook for project {project_id}")
+            hook(project)
+    except Exception as e:
+        from lozzalingo.core import db_log
+        db_log('error', 'projects', f'PROJECTS_ON_PUBLISH hook failed: {str(e)}',
+               {'project_id': project_id})
+
 
 def get_project_by_slug_db(slug):
     """Get single project by slug"""
@@ -734,6 +760,9 @@ def create_project():
             expected_release_date=expected_release_date
         )
 
+        if status == 'published':
+            _fire_publish_hook(project_id)
+
         return jsonify({
             'success': True,
             'id': project_id,
@@ -818,6 +847,10 @@ def update_project(project_id):
         # SEO auto-fallback: generate excerpt/meta_description from content
         excerpt, meta_description = _auto_seo(content, excerpt, meta_description)
 
+        # Capture previous status so we can detect a draft -> published transition
+        previous = get_project_db(project_id)
+        previous_status = previous.get('status') if previous else None
+
         success = update_project_db(
             project_id, title, content, image_url, year, status, project_status,
             excerpt=excerpt, meta_description=meta_description,
@@ -832,6 +865,8 @@ def update_project(project_id):
         )
 
         if success:
+            if status == 'published' and previous_status != 'published':
+                _fire_publish_hook(project_id)
             return jsonify({'success': True, 'message': 'Project updated successfully'})
         return jsonify({'error': 'Project not found'}), 404
     except Exception as e:
@@ -922,6 +957,50 @@ def upload_image():
     except Exception as e:
         print(f"Error uploading image: {e}")
         return jsonify({'error': 'Failed to upload image'}), 500
+
+
+@projects_bp.route('/upload-video', methods=['POST'])
+def upload_video():
+    """Upload video for projects editor"""
+    if 'admin_id' not in session:
+        return jsonify({'error': 'Authentication required'}), 401
+
+    if 'video' not in request.files:
+        return jsonify({'error': 'No video file provided'}), 400
+
+    file = request.files['video']
+    if file.filename == '':
+        return jsonify({'error': 'No file selected'}), 400
+
+    ALLOWED_EXTENSIONS = {'mp4', 'webm', 'mov'}
+    MAX_SIZE_BYTES = 200 * 1024 * 1024  # 200MB
+
+    def allowed_file(filename):
+        return '.' in filename and filename.rsplit('.', 1)[1].lower() in ALLOWED_EXTENSIONS
+
+    if not allowed_file(file.filename):
+        return jsonify({'error': 'Invalid file type. Allowed: mp4, webm, mov'}), 400
+
+    try:
+        from lozzalingo.core.storage import upload_file_raw
+
+        file_bytes = file.read()
+        if len(file_bytes) > MAX_SIZE_BYTES:
+            return jsonify({'error': f'File too large. Maximum {MAX_SIZE_BYTES // (1024*1024)}MB'}), 400
+
+        file_ext = file.filename.rsplit('.', 1)[1].lower()
+        unique_filename = f"{uuid.uuid4().hex}.{file_ext}"
+
+        video_url = upload_file_raw(file_bytes, unique_filename, 'projects')
+        print(f"[PROJECTS] Video uploaded: {unique_filename} ({len(file_bytes) / (1024*1024):.1f}MB)")
+
+        return jsonify({
+            'url': video_url
+        })
+
+    except Exception as e:
+        print(f"[PROJECTS] Error uploading video: {e}")
+        return jsonify({'error': 'Failed to upload video'}), 500
 
 
 @projects_bp.route('/crop-image', methods=['POST'])
