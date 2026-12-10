@@ -236,21 +236,44 @@ def _build_digest_html(brand_name, errors, critical_count, error_count):
     # Build source sections
     source_sections = ''
     for source, source_errors in sorted(by_source.items()):
-        rows = ''
+        # Group identical errors (same message + details) within this source
+        grouped = {}
+        group_order = []
         for e in source_errors:
-            # Parse time
-            try:
-                ts = datetime.fromisoformat(e['timestamp'])
-                time_str = ts.strftime('%H:%M:%S')
-            except Exception:
-                time_str = e['timestamp'][:8] if e['timestamp'] else ''
+            key = (e['message'], e['details'], e['level'])
+            if key not in grouped:
+                grouped[key] = []
+                group_order.append(key)
+            grouped[key].append(e)
 
-            is_critical = e['level'] == 'CRITICAL'
+        rows = ''
+        for key in group_order:
+            group = grouped[key]
+            msg, raw_details, level = key
+            count = len(group)
+
+            # Time: single timestamp or range (earliest - latest)
+            timestamps = []
+            for e in group:
+                try:
+                    timestamps.append(datetime.fromisoformat(e['timestamp']))
+                except Exception:
+                    pass
+            if len(timestamps) >= 2:
+                t_first = min(timestamps).strftime('%H:%M:%S')
+                t_last = max(timestamps).strftime('%H:%M:%S')
+                time_str = f'{t_first} - {t_last}'
+            elif timestamps:
+                time_str = timestamps[0].strftime('%H:%M:%S')
+            else:
+                time_str = group[0]['timestamp'][:8] if group[0]['timestamp'] else ''
+
+            is_critical = level == 'CRITICAL'
             row_bg = 'background: #fff0f0;' if is_critical else ''
             level_color = '#dc3545' if is_critical else '#e67700'
 
             # Truncate details
-            details = e['details']
+            details = raw_details
             if details:
                 try:
                     parsed = json.loads(details)
@@ -264,14 +287,18 @@ def _build_digest_html(brand_name, errors, critical_count, error_count):
             if details:
                 details_cell = f'<div style="font-size: 11px; color: #888; margin-top: 4px; font-family: monospace; word-break: break-all;">{details}</div>'
 
+            count_badge = ''
+            if count > 1:
+                count_badge = f' <span style="display: inline-block; background: #e9ecef; color: #495057; font-size: 11px; font-weight: 700; padding: 1px 6px; border-radius: 10px; margin-left: 6px;">x{count}</span>'
+
             rows += f'''
             <tr style="{row_bg} border-bottom: 1px solid #f0f0f0;">
-                <td style="padding: 8px 12px; font-size: 13px; color: #666; white-space: nowrap; vertical-align: top;">{time_str}</td>
+                <td style="padding: 8px 12px; font-size: 12px; color: #666; white-space: nowrap; vertical-align: top;">{time_str}</td>
                 <td style="padding: 8px 12px; font-size: 13px; vertical-align: top;">
-                    <span style="color: {level_color}; font-weight: 600;">{e['level']}</span>
+                    <span style="color: {level_color}; font-weight: 600;">{level}</span>
                 </td>
                 <td style="padding: 8px 12px; font-size: 13px; color: #333; vertical-align: top;">
-                    {e['message']}{details_cell}
+                    {msg}{count_badge}{details_cell}
                 </td>
             </tr>
             '''
