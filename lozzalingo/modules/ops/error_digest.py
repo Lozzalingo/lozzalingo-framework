@@ -28,6 +28,51 @@ _last_digest_date = None
 _digest_lock = threading.Lock()
 
 
+def _digest_marker_path(app, date_str):
+    """Path of the cross-process 'digest sent' marker file for a given date.
+
+    Lives next to the analytics DB (shared volume, survives restarts) so that
+    multiple Gunicorn workers, each running their own digest thread, cannot
+    all send the same daily email. Falls back to the system temp dir.
+    """
+    import tempfile
+    base = app.config.get('ANALYTICS_DB') or ''
+    directory = os.path.dirname(base) if base else ''
+    if not directory or not os.path.isdir(directory):
+        directory = tempfile.gettempdir()
+    return os.path.join(directory, f'.error_digest_sent_{date_str}')
+
+
+def _claim_digest_send(app, date_str):
+    """Atomically claim today's digest send across processes.
+
+    Returns True if this process won the claim (should send), False if
+    another worker already sent (marker exists).
+    """
+    marker = _digest_marker_path(app, date_str)
+    try:
+        fd = os.open(marker, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.close(fd)
+    except FileExistsError:
+        return False
+    except OSError as e:
+        # Cannot create marker (permissions, etc.) - fall back to in-process
+        # guard only, but log it so it is visible.
+        print(f"[ErrorDigest] Could not create send marker {marker}: {e}")
+        return True
+
+    # Clean up markers from previous days (keep the directory tidy)
+    try:
+        directory = os.path.dirname(marker)
+        for name in os.listdir(directory):
+            if name.startswith('.error_digest_sent_') and name != os.path.basename(marker):
+                os.remove(os.path.join(directory, name))
+    except OSError:
+        pass
+
+    return True
+
+
 def start_error_digest(app: Flask):
     """Start the background error digest thread.
 
@@ -67,6 +112,12 @@ def start_error_digest(app: Flask):
                         if _last_digest_date == today_str:
                             continue
                         _last_digest_date = today_str
+
+                    # Cross-process guard: Gunicorn runs multiple workers, each
+                    # with its own digest thread. Only one may send per day.
+                    if not _claim_digest_send(app, today_str):
+                        print(f"[ErrorDigest] Digest for {today_str} already sent by another worker, skipping")
+                        continue
 
                     print(f"[ErrorDigest] Sending daily error digest for {today_str}")
                     send_error_digest(app)
